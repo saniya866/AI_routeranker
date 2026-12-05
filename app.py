@@ -5,97 +5,175 @@ import plotly.express as px
 import streamlit as st
 
 st.set_page_config(page_title="RouteRanker", page_icon="🚌", layout="wide")
-st.title("🚌 RouteRanker: AI-Powered Bus Route Optimization")
-st.caption("Bengaluru (BMTC) GTFS data. Overcrowding is ESTIMATED from schedule data, because GTFS has no passenger counts.")
 
-up = st.sidebar.file_uploader("Upload a routes CSV (same columns as routes_final.csv)", type="csv")
 @st.cache_data
-def load(path):
+def read(path):
     return pd.read_csv(path)
-if up is not None:
-    df = pd.read_csv(up)
-elif os.path.exists("routes_final.csv"):
-    df = load("routes_final.csv")
-else:
-    st.error("routes_final.csv not found. Run Cell A first.")
-    st.stop()
 
+def analyze_gtfs(routes, trips, st_times):
+    """Quick rule-based analysis of any uploaded GTFS feed."""
+    st_times = st_times.merge(trips[["trip_id", "route_id"]], on="trip_id", how="inner")
+    st_times["hour"] = pd.to_numeric(st_times["arrival_time"].str.strip().str[:2], errors="coerce") % 24
+    st_times = st_times.dropna(subset=["hour"])
+    pop = st_times.groupby("stop_id")["route_id"].nunique()
+    st_times["pop"] = st_times["stop_id"].map(pop)
+    per_trip = st_times.groupby(["route_id", "trip_id"]).agg(
+        start=("hour", "min"), stops=("stop_id", "size"), activity=("pop", "sum")).reset_index()
+    out = per_trip.groupby("route_id").agg(
+        trips=("trip_id", "nunique"), avg_stops=("stops", "mean"), activity=("activity", "sum")).reset_index()
+    out["load"] = out.activity / out.trips
+    out["headway_min"] = (18 * 60) / out.trips
+    hi, lo = out.load.quantile(0.75), out.load.quantile(0.25)
+    out["type"] = np.where(out.load >= hi, "overcrowded", np.where(out.load <= lo, "underused", "balanced"))
+    out["suggestion"] = out.type.map({"overcrowded": "Add buses / increase frequency",
+                                      "underused": "Reduce trips, move buses to busy routes",
+                                      "balanced": "Keep as is"})
+    name = routes.set_index("route_id")["route_short_name"] if "route_short_name" in routes.columns else None
+    out.insert(1, "route", out.route_id.map(name) if name is not None else out.route_id)
+    hourly = st_times.groupby("hour").trip_id.nunique().rename("trips_active").reset_index()
+    return out.round(1), hourly
+
+if not os.path.exists("routes_final.csv"):
+    st.error("routes_final.csv not found.")
+    st.stop()
+df = read("routes_final.csv")
 cols = list(df.columns)
-name_col = next((c for c in ["route", "route_short_name", "route_name", "route_id"] if c in cols), None)
-if name_col is None:
-    df["route"] = df.index.astype(str); name_col = "route"
+name_col = "route" if "route" in cols else next(c for c in ["route_short_name", "route_id"] if c in cols)
 trips_col = next((c for c in ["trips", "total_trips", "n_trips"] if c in cols), None)
-demand_col = "load" if "load" in cols else None
+load_col = "load" if "load" in cols else None
 head_col = next((c for c in cols if "headway" in c.lower()), None)
 len_col = next((c for c in cols if "length" in c.lower() and pd.api.types.is_numeric_dtype(df[c])), None)
 num_cols = [c for c in cols if pd.api.types.is_numeric_dtype(df[c])]
-for need in ["predicted", "suggestion", "cluster"]:
-    if need not in cols:
-        st.error(f"Column '{need}' is missing. Run Cell A and use routes_final.csv.")
-        st.stop()
+COLORS = {"overcrowded": "#d62728", "balanced": "#2ca02c", "underused": "#1f77b4"}
 
 st.sidebar.header("Filters")
+st.sidebar.caption("These filters change the Dashboard, Route explorer, Clusters and Merge tabs.")
 types = st.sidebar.multiselect("Route type", ["overcrowded", "balanced", "underused"],
                                default=["overcrowded", "balanced", "underused"])
 clusters = st.sidebar.multiselect("Cluster", sorted(df.cluster.unique()), default=sorted(df.cluster.unique()))
-search = st.sidebar.text_input("Search route name")
+search = st.sidebar.text_input("Search route name (e.g. 335E)")
 view = df[df.predicted.isin(types) & df.cluster.isin(clusters)]
 if search:
     view = view[view[name_col].astype(str).str.contains(search, case=False, na=False)]
+st.sidebar.success(f"Showing {len(view):,} of {len(df):,} routes")
 
-tab1, tab2, tab3, tab4, tab5 = st.tabs(["Overview", "Route explorer", "Clusters", "Optimization simulator", "Model & notes"])
+st.title("🚌 RouteRanker")
+st.markdown("**AI-powered bus route optimization for Bengaluru (BMTC).** Find overcrowded and underused routes, "
+            "see what to change, and test the impact before acting.")
+with st.expander("What is this and how do I use it?"):
+    st.markdown("""
+**Problem:** some buses are packed, some run almost empty, and some routes overlap. Planners cannot check thousands of routes by hand.
 
-with tab1:
+**What this tool does:** it reads public bus timetable data (GTFS), estimates how loaded each route is, groups similar routes
+with machine learning, predicts whether each route is **overcrowded, balanced or underused**, and recommends an action.
+
+**How to use it:**
+1. **Dashboard:** the big picture and the recommended actions.
+2. **Route explorer:** search any route and see its suggested action.
+3. **Map:** where bus stop activity is concentrated.
+4. **Merge suggestions:** routes that cover almost the same stops.
+5. **Optimization simulator:** move the sliders to add or remove trips and see the before and after.
+6. **Analyze your GTFS:** upload your own GTFS files for a quick analysis.
+""")
+
+tabs = st.tabs(["Dashboard", "Route explorer", "Map", "Merge suggestions", "Clusters",
+                "Optimization simulator", "Analyze your GTFS", "Model & notes"])
+
+with tabs[0]:
+    n_over, n_bal, n_under = [(view.predicted == t).sum() for t in ["overcrowded", "balanced", "underused"]]
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Routes analysed", f"{len(df):,}")
-    c2.metric("Overcrowded", f"{(df.predicted == 'overcrowded').sum():,}")
-    c3.metric("Balanced", f"{(df.predicted == 'balanced').sum():,}")
-    c4.metric("Underused", f"{(df.predicted == 'underused').sum():,}")
+    c1.metric("Routes shown", f"{len(view):,}")
+    c2.metric("Overcrowded", f"{n_over:,}")
+    c3.metric("Balanced", f"{n_bal:,}")
+    c4.metric("Underused", f"{n_under:,}")
+    ov_n = len(read("overlapping_routes.csv")) if os.path.exists("overlapping_routes.csv") else 0
+    st.info(f"**Key findings:** {n_over:,} routes need more buses, {n_under:,} routes can give up trips, "
+            f"and {ov_n:,} pairs of routes overlap on almost all of their stops.")
     a, b = st.columns(2)
-    cnt = df.predicted.value_counts().reset_index()
-    cnt.columns = ["type", "routes"]
-    a.plotly_chart(px.bar(cnt, x="type", y="routes", color="type", title="Routes by predicted type",
-                          color_discrete_map={"overcrowded": "#d62728", "balanced": "#2ca02c", "underused": "#1f77b4"}),
-                   width="stretch")
-    sg = df.suggestion.value_counts().reset_index()
-    sg.columns = ["suggestion", "routes"]
-    b.plotly_chart(px.pie(sg, names="suggestion", values="routes", title="Recommended actions"), width="stretch")
+    if len(view):
+        cnt = view.predicted.value_counts().reset_index(); cnt.columns = ["type", "routes"]
+        a.plotly_chart(px.bar(cnt, x="type", y="routes", color="type", color_discrete_map=COLORS,
+                              title="Routes by predicted type"), width="stretch")
+        sg = view.suggestion.value_counts().reset_index(); sg.columns = ["suggestion", "routes"]
+        b.plotly_chart(px.pie(sg, names="suggestion", values="routes", title="Recommended actions"), width="stretch")
     if os.path.exists("hourly_demand.csv"):
-        h = pd.read_csv("hourly_demand.csv")
-        st.plotly_chart(px.line(h, x="hour", y="demand", markers=True, title="Estimated demand by hour of day"),
-                        width="stretch")
+        h = read("hourly_demand.csv")
+        st.plotly_chart(px.line(h, x="hour", y=h.columns[1], markers=True,
+                                title="Bus activity by hour of day (peaks = busiest times)"), width="stretch")
 
-with tab2:
+with tabs[1]:
     st.subheader(f"{len(view):,} routes match the filters")
-    show = [c for c in [name_col, "predicted", "suggestion", "cluster", trips_col, head_col, len_col, demand_col] if c]
-    st.dataframe(view[show].round(1), width="stretch", height=420)
+    show = [c for c in [name_col, "predicted", "suggestion", "cluster", trips_col, head_col, len_col, load_col] if c]
+    if len(view):
+        pick = st.selectbox("Pick a route to see details", view[name_col].astype(str).unique())
+        for _, r in view[view[name_col].astype(str) == pick].head(2).iterrows():
+            d1, d2, d3, d4 = st.columns(4)
+            d1.metric("Predicted type", r.predicted)
+            if trips_col: d2.metric("Trips per day", f"{r[trips_col]:.0f}")
+            if head_col: d3.metric("Gap between buses (min)", f"{r[head_col]:.0f}")
+            if len_col: d4.metric("Route length (km)", f"{r[len_col]:.1f}")
+            st.success(f"Recommended action: **{r.suggestion}**")
+    st.dataframe(view[show].round(1), width="stretch", height=380)
     st.download_button("Download this table (CSV)", view[show].to_csv(index=False), "routes_filtered.csv")
-    if demand_col and trips_col:
+    if load_col:
         st.markdown("**Top 10 overcrowded routes that need more buses**")
-        oc = df[df.predicted == "overcrowded"].copy()
-        oc["load_per_trip"] = oc[demand_col]
-        st.dataframe(oc.nlargest(10, "load_per_trip")[[name_col, trips_col, "load_per_trip", "suggestion"]].round(1),
-                     width="stretch")
+        top = view[view.predicted == "overcrowded"].nlargest(10, load_col)
+        st.dataframe(top[[c for c in [name_col, trips_col, head_col, load_col, "suggestion"] if c]].round(1), width="stretch")
 
-with tab3:
-    st.write("Routes grouped by similar usage (KMeans). Pick any two features to explore.")
+with tabs[2]:
+    if os.path.exists("stops_activity.csv"):
+        sm = read("stops_activity.csv")
+        st.write("Each dot is a bus stop. **Bigger and redder = more bus visits.** Dense areas are where buses concentrate.")
+        sm = sm[sm.visits > 0]
+        try:
+            fig = px.scatter_map(sm, lat="stop_lat", lon="stop_lon", color="visits", size="visits", size_max=14,
+                                 hover_name="stop_name" if "stop_name" in sm.columns else None,
+                                 color_continuous_scale="YlOrRd", zoom=10, height=600)
+            fig.update_layout(map_style="open-street-map", margin=dict(l=0, r=0, t=0, b=0))
+        except Exception:
+            fig = px.scatter_mapbox(sm, lat="stop_lat", lon="stop_lon", color="visits", size="visits", size_max=14,
+                                    color_continuous_scale="YlOrRd", zoom=10, height=600)
+            fig.update_layout(mapbox_style="open-street-map", margin=dict(l=0, r=0, t=0, b=0))
+        st.plotly_chart(fig, width="stretch")
+    else:
+        st.info("Map data (stops_activity.csv) not found.")
+
+with tabs[3]:
+    if os.path.exists("overlapping_routes.csv"):
+        ov = read("overlapping_routes.csv")
+        st.write("These pairs of routes share almost all of their stops. **Merging or re-timing them can free buses** "
+                 "for crowded routes. Treat each pair as a candidate to review, not an automatic decision.")
+        st.metric("Overlapping route pairs", f"{len(ov):,}")
+        sortc = next((c for c in ov.columns if "overlap" in c.lower() or "jaccard" in c.lower()), None)
+        if sortc:
+            ov = ov.sort_values(sortc, ascending=False)
+        q = st.text_input("Search a route in this list")
+        if q:
+            ov = ov[ov.astype(str).apply(lambda r: r.str.contains(q, case=False).any(), axis=1)]
+        st.dataframe(ov.head(500), width="stretch", height=420)
+        st.download_button("Download merge candidates (CSV)", ov.to_csv(index=False), "merge_candidates.csv")
+    else:
+        st.info("overlapping_routes.csv not found.")
+
+with tabs[4]:
+    st.write("Routes grouped by similar usage using **KMeans**. Pick any two features to explore.")
     dx = num_cols.index(head_col) if head_col in num_cols else 0
     dy = num_cols.index(trips_col) if trips_col in num_cols else min(1, len(num_cols) - 1)
     x = st.selectbox("X axis", num_cols, index=dx)
     y = st.selectbox("Y axis", num_cols, index=dy)
     plot_df = view.copy(); plot_df["cluster"] = plot_df["cluster"].astype(str)
-    st.plotly_chart(px.scatter(plot_df, x=x, y=y, color="cluster", symbol="predicted",
-                               hover_name=name_col, opacity=0.7, log_x=(x == head_col), log_y=(y == trips_col)),
-                    width="stretch")
+    if len(plot_df):
+        st.plotly_chart(px.scatter(plot_df, x=x, y=y, color="cluster", symbol="predicted", hover_name=name_col,
+                                   opacity=0.7, log_x=(x == head_col), log_y=(y == trips_col)), width="stretch")
     if "dbscan" in df.columns:
-        odd = df[df.dbscan == -1]
+        odd = view[view.dbscan == -1]
         st.markdown(f"**{len(odd)} unusual routes found by DBSCAN** (they do not fit any normal group)")
         st.dataframe(odd[[c for c in [name_col, "predicted", trips_col, head_col, len_col] if c]].round(1),
                      width="stretch", height=250)
 
-with tab4:
-    st.write("Test a change: add trips on overcrowded routes and take them from underused ones.")
-    if trips_col and demand_col:
+with tabs[5]:
+    st.write("**What if we move buses?** Add trips on overcrowded routes and take them from underused ones.")
+    if trips_col and load_col:
         s1, s2 = st.columns(2)
         add = s1.slider("Add trips on overcrowded routes (%)", 0, 100, 25)
         cut = s2.slider("Remove trips from underused routes (%)", 0, 50, 15)
@@ -103,13 +181,11 @@ with tab4:
         new_t = t.copy()
         new_t[df.predicted == "overcrowded"] = t[df.predicted == "overcrowded"] * (1 + add / 100)
         new_t[df.predicted == "underused"] = t[df.predicted == "underused"] * (1 - cut / 100)
-        load0, load1 = df[demand_col], df[demand_col] * t / new_t
+        load0, load1 = df[load_col], df[load_col] * t / new_t
         hi, lo = load0.quantile(0.75), load0.quantile(0.25)
-        res = pd.DataFrame({"Before": [t.sum(), (load0 >= hi).sum(), (load0 <= lo).sum(),
-                                       load0[df.predicted == "overcrowded"].mean()],
-                            "After": [new_t.sum(), (load1 >= hi).sum(), (load1 <= lo).sum(),
-                                      load1[df.predicted == "overcrowded"].mean()]},
-                           index=["Total trips", "Overcrowded routes", "Underused routes", "Avg load on overcrowded routes"])
+        res = pd.DataFrame({"Before": [t.sum(), (load0 >= hi).sum(), (load0 <= lo).sum()],
+                            "After": [new_t.sum(), (load1 >= hi).sum(), (load1 <= lo).sum()]},
+                           index=["Total trips", "Overcrowded routes", "Underused routes"])
         m1, m2, m3 = st.columns(3)
         m1.metric("Overcrowded routes", int(res.loc["Overcrowded routes", "After"]),
                   int(res.loc["Overcrowded routes", "After"] - res.loc["Overcrowded routes", "Before"]), delta_color="inverse")
@@ -117,22 +193,49 @@ with tab4:
                   int(res.loc["Underused routes", "After"] - res.loc["Underused routes", "Before"]), delta_color="inverse")
         m3.metric("Total trips", int(res.loc["Total trips", "After"]),
                   int(res.loc["Total trips", "After"] - res.loc["Total trips", "Before"]), delta_color="off")
-        st.dataframe(res.round(1), width="stretch")
         long = res.iloc[1:3].reset_index().melt(id_vars="index", var_name="Scenario", value_name="Routes")
         st.plotly_chart(px.bar(long, x="index", y="Routes", color="Scenario", barmode="group",
-                               title="Before vs after (simulated)"), width="stretch")
-        st.caption("This is a what-if simulation on estimated demand, not measured passenger data.")
+                               title="Current vs optimized (simulated)"), width="stretch")
+        st.dataframe(res.round(0), width="stretch")
+        st.caption("A what-if simulation on estimated load, not measured passenger data.")
     else:
-        st.info("Trips or load column not found, so the simulator is unavailable.")
+        st.info("Trips or load column not found.")
 
-with tab5:
-    if os.path.exists("model_results.csv"):
-        st.markdown("**Model testing results (on unseen routes)**")
-        st.dataframe(pd.read_csv("model_results.csv", index_col=0), width="stretch")
+with tabs[6]:
+    st.write("Upload the three GTFS files of any city for a **quick analysis**: `routes.txt`, `trips.txt`, `stop_times.txt`.")
+    files = st.file_uploader("Choose the 3 files", type=["txt", "csv"], accept_multiple_files=True)
+    got = {f.name.lower().replace(".csv", ".txt"): f for f in files}
+    if all(k in got for k in ["routes.txt", "trips.txt", "stop_times.txt"]):
+        with st.spinner("Analyzing..."):
+            r_ = pd.read_csv(got["routes.txt"], dtype=str)
+            t_ = pd.read_csv(got["trips.txt"], dtype=str, usecols=["route_id", "trip_id"])
+            s_ = pd.read_csv(got["stop_times.txt"], dtype=str, usecols=["trip_id", "arrival_time", "stop_id"])
+            res_up, hourly_up = analyze_gtfs(r_, t_, s_)
+        k1, k2, k3 = st.columns(3)
+        for k, t_name in zip([k1, k2, k3], ["overcrowded", "balanced", "underused"]):
+            k.metric(t_name.capitalize(), f"{(res_up.type == t_name).sum():,}")
+        st.plotly_chart(px.bar(hourly_up, x="hour", y="trips_active", title="Trips active by hour"), width="stretch")
+        st.dataframe(res_up.drop(columns=["activity"]), width="stretch", height=380)
+        st.download_button("Download analysis (CSV)", res_up.to_csv(index=False), "uploaded_gtfs_analysis.csv")
+        st.caption("Quick rule-based view (load ranking). The trained models are shown in the other tabs.")
+    elif files:
+        st.warning("Please upload all three files: routes.txt, trips.txt and stop_times.txt.")
+
+with tabs[7]:
+    st.markdown("### How it works")
     st.markdown("""
-**How it works:** GTFS bus timetable data is cleaned, features are created (trips, bus gap, route length, load estimate),
-routes are grouped with KMeans and DBSCAN, and Random Forest / XGBoost predict whether a route is overcrowded, balanced or underused.
-
-**Limitations:** GTFS has schedules, not passenger counts, so the labels come from an estimated load score.
-The before/after numbers are a simulation. Real passenger or GPS data would make the results stronger.
+1. **Data:** BMTC bus timetable data (GTFS): routes, trips, stops and timings.
+2. **Cleaning and features:** times converted to seconds (GTFS has times like 25:30), trips per route, route length, gap between buses, estimated load.
+3. **Clustering:** KMeans groups similar routes. DBSCAN finds unusual routes.
+4. **Classification:** Random Forest and XGBoost predict overcrowded, balanced or underused.
+5. **Suggestions:** add buses, reduce trips, or review overlapping routes. The simulator shows the effect.
+""")
+    if os.path.exists("model_results.csv"):
+        st.markdown("### Model testing results (on routes the models never saw)")
+        mr = read("model_results.csv").rename(columns={"Unnamed: 0": "model"})
+        st.dataframe(mr, width="stretch")
+    st.markdown("""
+### Limitations
+GTFS has schedules, not passenger counts, so overcrowding is **estimated** from a load score. The before/after numbers are a simulation.
+Real passenger or GPS data would make the results stronger.
 """)
